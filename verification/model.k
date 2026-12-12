@@ -91,6 +91,7 @@ fn page_cases() {
     } } }
     replay_cases(index);
     prepare_cases();
+    lease_cases();
 }
 fn reference_crc(bytes: const u8[:]) -> u32 {
     var state: u32 = 0xffffffff;
@@ -251,4 +252,55 @@ fn group_cases() {
             law(index, true, ok, post); index += 1;
         }
     }
+}
+fn lease_cases() {
+    var index = 2573;
+    for ttl in [0, 1, 2, 127] { for remain in [0, 1, 2, 127] { for flags in 32 {
+        var key = str("\0\0\0\0\0\0\0\x01");
+        var msg = str("\x08\x01\x10"); msg.push(ttl as u8);
+        if remain != 0 { msg.push(24); msg.push(remain as u8); }
+        if (flags & 1) != 0 { key.pop(); }
+        if (flags & 2) != 0 { msg[1] = 3; }
+        if (flags & 4) != 0 { msg.append("\x10\x01"); }
+        if (flags & 8) != 0 { msg.push(128); }
+        if (flags & 16) != 0 { key[0] = 128; }
+        var g = storage_bplus::Grant { id: 99, ttl: 77, attached: 42, .. };
+        let ok = storage_bplus::decode_grant(key, msg, g);
+        let want = flags == 0 && ttl > 0 && remain <= ttl;
+        let post = if want { g.id == 1 && g.ttl == ttl && g.remaining == remain && g.attached == 0 } else { g.id == 99 && g.ttl == 77 && g.attached == 42 };
+        law(index, want, ok, post); index += 1;
+    } } }
+    let names = [storage_bplus::Entry { "key", "\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" },
+          storage_bplus::Entry { "lease", "\x05\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" }];
+    let table = [storage_bplus::Entry { "\0\0\0\0\0\0\0\x01", "\x08\x01\x10\x08" },
+          storage_bplus::Entry { "\0\0\0\0\0\0\0\x03", "\x08\x03\x10\x09\x18\x02" }];
+    for which in 4 { for a in 5 { for b in 5 {
+        var raw = str("");
+        for i in 2 { storage_bplus::allocate(raw, i, 4, 0, 4096); storage_bplus::meta(raw[i * 4096..], i, 6); }
+        storage_bplus::allocate(raw, 2, 16, 0, 4096); storage_bplus::leaf(raw, names);
+        raw[12304] = 1; raw[12320] = 1;
+        var av = str("\x0a\x01a\x10\x02\x18\x03\x20\x02"); if a != 0 { av.push(48); av.push(a as u8); }
+        var bv = str("\x0a\x01b\x10\x04\x18\x04\x20\x01"); if b != 0 { bv.push(48); bv.push(b as u8); }
+        let history = [storage_bplus::Entry { "\0\0\0\0\0\0\0\x02_\0\0\0\0\0\0\0\0", "\x0a\x01a\x10\x02\x18\x02\x20\x01\x30\x09" },
+              storage_bplus::Entry { "\0\0\0\0\0\0\0\x03_\0\0\0\0\0\0\0\0", av[..] },
+              storage_bplus::Entry { "\0\0\0\0\0\0\0\x04_\0\0\0\0\0\0\0\0", bv[..] }];
+        storage_bplus::leaf(raw, history);
+        var grants: storage_bplus::Entry[>..] = [];
+        if (which & 1) != 0 { grants.push(table[0]); } if (which & 2) != 0 { grants.push(table[1]); }
+        storage_bplus::leaf(raw, grants); let digest = storage_bplus::snapshot_digest(raw); raw.append(digest);
+        var state = storage_bplus::Status { revision: 99, .. }; var rows: storage_bplus::Live[>..] = []; var g: storage_bplus::Grant[>..] = [];
+        g.push(storage_bplus::Grant { id: 77, .. }); rows.push(storage_bplus::Live { version: 55, .. });
+        let rc = storage_bplus::recover_leases(raw, rows, g, state);
+        var want = true;
+        for id in [a, b] { if id != 0 && !(id == 1 && (which & 1) != 0) && !(id == 3 && (which & 2) != 0) { want = false; } }
+        var post = rc == 4 && state.revision == 99 && g.len == 1 && g[0].id == 77 && rows.len == 1 && rows[0].version == 55;
+        if want {
+            post = state.revision == 4 && rows.len == 2 && rows[0].lease == a && rows[1].lease == b && g.len == grants.len;
+            for item in g {
+                var count = 0; if item.id == a { count += 1; } if item.id == b { count += 1; }
+                post = post && item.attached == count && item.remaining == (if item.id == 3 { 2 } else { 0 });
+            }
+        }
+        law(index, want, rc == 0, post); index += 1;
+    } } }
 }

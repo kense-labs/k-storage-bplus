@@ -348,8 +348,8 @@ fn prepare_single(sealed: const u8[:], hex: const u8[:], member: const u8[:], ou
     }
     let prefix = str("{\"id\":", id, ",\"peerURLs\":[\"");
     if id == 0 || hex[0] == 48 || member.len <= prefix.len || member[..prefix.len] != prefix[..] || member[member.len - 1] != 125 { return 2; }
-    var live: Live[>..] = []; var state = Status { .. };
-    let code = recover_etcd(sealed, live, state); if code != 0 { return code; }
+    var live:   Live[>..]  = []; var state = Status { .. };
+    var grants: Grant[>..] = []; let code = recover_leases(sealed, live, grants, state); if code != 0 { return code; }
     let data = sealed[..state.bytes];
     var rows: Record[>..] = []; var info = Image { .. };
     if scan_pages(data, "members_removed", rows, info) != 0 || rows.len != 0 { return 4; }
@@ -437,7 +437,7 @@ fn prepare_group(sealed: const u8[:], members: const Entry[:], out: u8[>..]&, st
     }
     conf.append("],\"auto_leave\":false}");
     var state = Status { .. }; var live: Live[>..] = [];
-    let rc = recover_etcd(sealed, live, state); if rc != 0 { return rc; }
+    var grants: Grant[>..] = []; let rc = recover_leases(sealed, live, grants, state); if rc != 0 { return rc; }
     let data = sealed[..state.bytes]; var m = Image { .. }; if !snapshot_meta(data, m) { return 4; }
     var used = str(""); for j in m.pages { used.push(0); }
     var dirs: Record[>..] = [];
@@ -486,4 +486,48 @@ fn prepare_group(sealed: const u8[:], members: const Entry[:], out: u8[>..]&, st
     if flags != 31 || db.len > 67108864 { return 4; }
     meta(db[..4096], 0, db.len / 4096); meta(db[4096..8192], 1, db.len / 4096);
     out.clear(); out.append(db); status = state; return 0;
+}
+
+// RemainingTTL is an optional persisted checkpoint, not a wall-clock deadline.
+struct Grant { id: i64 = 0, ttl: i64 = 0, remaining: i64 = 0, attached: i64 = 0 }
+fn decode_grant(key: const u8[:], payload: const u8[:], out: Grant&) -> bool {
+    if key.len != 8 || key[0] >= 128 || payload.len > 30 { return false; }
+    var id: i64 = 0; for b in key { id = (id << 8) | b; }
+    if id == 0 { return false; }
+    var g = Grant { .. }; var pos = 0; var seen = 0;
+    while pos < payload.len {
+        let tag = unsigned_field(payload, pos, payload.len);
+        if tag != 8 && tag != 16 && tag != 24 { return false; }
+        let bit = 1 << (tag >> 3); if (seen & bit) != 0 { return false; } seen |= bit;
+        let x = unsigned_field(payload, pos, payload.len); if x < 0 { return false; }
+        if tag == 8 { g.id = x; } else if tag == 16 { g.ttl = x; } else { g.remaining = x; }
+    }
+    if g.id != id || g.ttl < 1 || g.ttl > 9000000000 || g.remaining > g.ttl { return false; }
+    out = g; return true;
+}
+fn recover_leases(sealed: const u8[:], out: Live[>..]&, grants: Grant[>..]&, status: Status&) -> i64 {
+    var state = Status { .. }; var live: Live[>..] = [];
+    let rc = recover_etcd(sealed, live, state); if rc != 0 { return rc; }
+    var meta = Image { .. }; var records: Record[>..] = [];
+    let scan = scan_pages(sealed[..state.bytes], "lease", records, meta);
+    if scan != 0 && scan != 5 { return 4; }
+    var table: Grant[>..] = [];
+    for r in records {
+        var g = Grant { .. };
+        if r.bucket || !decode_grant(sealed[r.key..r.value], sealed[r.value..r.end], g) { return 4; }
+        table.push(g);
+    }
+    // Only the latest live value owns an attachment. Earlier revisions can
+    // refer to already revoked leases without invalidating the database.
+    for item in live {
+        if item.lease == 0 { continue; }
+        var lo = 0; var hi = table.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if table[mid].id < item.lease { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo == table.len || table[lo].id != item.lease { return 4; }
+        table[lo].attached += 1;
+    }
+    out.clear(); out.append(live); grants.clear(); grants.append(table); status = state; return 0;
 }

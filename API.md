@@ -43,3 +43,9 @@ prepare_group(sealed, members, out, status) 接收通过 k-storage-wal 的 plan 
 重建顶层目录和扁平桶，保留桶序号、MVCC 键值及其他业务记录，替换 members，清空 members_removed，重写 confState、term 与 consistent_index。新任期为 1，新提交索引为投票成员数。成功返回 0，out 为无摘要的 4096 字节页数据库，status 描述输入快照。失败保持输出，返回 2 表示成员列表错误，4 表示输入结构、元数据或输出限制错误，5 表示缺少 key 桶。
 
 输入沿用 recover_etcd 限制。顶层最多 128 个桶，输出最多 64 MiB，每桶至多一层分支和 65535 个叶节点。未实现嵌套桶、learner、修订提升或在线迁移。准备完成后用相同的投票组为每个成员生成独立 WAL 目录。
+
+## 恢复前的租约一致性
+
+recover_leases(sealed, out, grants, status) 在 recover_etcd 基础上读取 lease 桶。Grant 包含正 i64 id、授予秒数 ttl、持久化检查点 remaining 和当前绑定键数 attached。remaining 为 0 表示无有效检查点，不表示已过期。仅将当前存活键计入绑定。历史版本可以引用已撤销的租约。
+
+校验八字节大端键与消息 ID 相同、授予期限 1–9000000000 秒、检查点在 0 到授予期限之间，字段不重复。存活键若引用缺失的租约则返回 4 并保持三个输出。无 lease 桶且没有存活引用时允许通过。prepare_single 和 prepare_group 在生成数据库前执行上述检查。K 不推断墙钟到期时间，恢复后的计时和到期删除由运行实例执行。
