@@ -23,3 +23,9 @@ scan_bucket(data, name, out, info) 接收带 32 字节 SHA-256 尾部的离线�
 build 写入器仍限单个 key 桶、4096 字节页和最多 128 条记录。旧版在非末尾分组再次分裂时可能丢失尾部记录。已保存的历史文件应与原始键值清单比对，必要时从原始数据重新生成。
 
 离线快照要求两份元页的事务号非负且相邻，采用较新的一份。bbolt Tx.WriteTo 总将当前事务写入第 0 页，包括奇数事务。
+
+## 离线恢复 etcd 的存活键
+
+recover_etcd(sealed, out, status) 接收带 SHA-256 尾部的独立快照。成功返回 0，按二进制键升序替换 Live 列表。使用输入的 [key, stop) 和 [value, end) 区间读取键和值，保留输入直至使用完毕。created、modified、version、lease 为最新记录中的创建修订、修改修订、版本和租约号。Status 含按目录顺序对桶名与每对键值计算的 CRC32C checksum、最后主修订 revision、存活键数 count、无尾部的 bytes、原始 storageVersion 字节 version。空历史的 revision 为 0。失败返回 4 或缺少 key 桶时的 5，保持原输出。snapshot_digest 仅计算输入字节的 SHA-256。
+
+要求扁平桶，检查所有桶间页引用互斥。若存在持久化空闲列表，还要求顺序、范围和页覆盖正确。无持久化列表时不判断不可达页是否空闲。限制同 scan_bucket，另限存储版本 64 字节、MVCC 键为 17 字节或尾随 t 的 18 字节、protobuf 为六个已知字段的非重复子集、非负有符号 64 位范围，墓碑仅含键。保留租约号但不重启租约，不验证历史因果一致性和存储版本语义，不重建 WAL、集群成员或服务目录。

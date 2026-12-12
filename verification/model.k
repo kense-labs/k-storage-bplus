@@ -89,4 +89,71 @@ fn page_cases() {
         let newest = if first > second { first } else { second };
         law(index, want, ok, info.tx == (if want { newest } else { 77 })); index += 1;
     } } }
+    replay_cases(index);
+}
+fn reference_crc(bytes: const u8[:]) -> u32 {
+    var state: u32 = 0xffffffff;
+    for b in bytes {
+        state ^= b;
+        for i in 8 { if (state & 1) == 1 { state = (state >> 1) ^ 0x82f63b78; } else { state >>= 1; } }
+    }
+    return state ^ 0xffffffff;
+}
+fn replay_cases(start: i64) {
+    assert(reference_crc("123456789") == 0xe3069283);
+    for code in 256 {
+        var keys: u8[..18][4] = [""; 4]; var values: u8[..16][4] = [""; 4];
+        var first = [0, 0]; var last = [0, 0]; var versions = [0, 0];
+        var entries: storage_bplus::Entry[>..] = [];
+        var stream = str("key");
+        for j in 4 {
+            let op = (code >> (2 * j)) & 3; let id = op & 1; let rev = j + 2;
+            keys[j].append("\0\0\0\0\0\0\0"); keys[j].push(rev as u8); keys[j].append("_\0\0\0\0\0\0\0\0");
+            values[j].append("\x0a\x01"); values[j].push((97 + id) as u8);
+            if op >= 2 {
+                keys[j].push(116); first[id] = 0; last[id] = 0; versions[id] = 0;
+            } else {
+                if first[id] == 0 { first[id] = rev; }
+                last[id] = rev; versions[id] += 1;
+                values[j].push(16); values[j].push(first[id] as u8); values[j].push(24); values[j].push(rev as u8);
+                values[j].push(32); values[j].push(versions[id] as u8); values[j].append("\x2a\x01"); values[j].push(rev as u8);
+                values[j].append("\x30\x07");
+            }
+            stream.append(keys[j]); stream.append(values[j]);
+        }
+        for j in 4 { entries.push(storage_bplus::Entry { keys[j][..], values[j][..] }); }
+        var data = str(""); assert(storage_bplus::build(entries, 4, data) == 0);
+        var rows: storage_bplus::Live[>..] = [];
+        var info = storage_bplus::Status { .. };
+        let rc = storage_bplus::recover_etcd(data, rows, info);
+        var ok = info.bytes == data.len - 32 && info.revision == 5 && info.count == rows.len && info.checksum == reference_crc(stream);
+        var n = 0;
+        for id in 2 {
+            if last[id] == 0 { continue; }
+            if n >= rows.len { ok = false; break; }
+            let r = rows[n]; n += 1;
+            if r.stop != r.key + 1 || data[r.key] != 97 + id || r.created != first[id] || r.modified != last[id] || r.version != versions[id] || r.lease != 7 || r.end != r.value + 1 || data[r.value] != last[id] { ok = false; }
+        }
+        law(start + code, true, rc == 0, ok && n == rows.len);
+    }
+    let one = [storage_bplus::Entry { "\0\0\0\0\0\0\0\x02_\0\0\0\0\0\0\0\0", "\x0a\x01a\x10\x02\x18\x02\x20\x01" }];
+    var base = str(""); assert(storage_bplus::build(one, 4, base) == 0);
+    for flags in 256 {
+        var data = str(base[..base.len - 32]);
+        let free = 8192; let key = 16384 + 32; let val = key + 17;
+        if (flags & 1) != 0 { data[free + 10] = 1; data[free + 16] = 4; }
+        if (flags & 2) != 0 { data[free + 8] = 2; }
+        if (flags & 4) != 0 { data[free + 12] = 9; }
+        if (flags & 8) != 0 { data[key + 8] = 0; }
+        if (flags & 16) != 0 { data[val + 1] = 250; }
+        if (flags & 32) != 0 { data[val + 6] = 3; }
+        if (flags & 64) != 0 { data[val + 8] = 128; }
+        let digest = storage_bplus::snapshot_digest(data); data.append(digest);
+        if (flags & 128) != 0 { data[data.len - 1] ^= 1; }
+        var rows: storage_bplus::Live[>..] = []; rows.push(storage_bplus::Live { version: 99, .. });
+        var info = storage_bplus::Status { revision: 77, .. };
+        let rc = storage_bplus::recover_etcd(data, rows, info);
+        let post = if flags == 0 { info.revision == 2 && rows.len == 1 && rows[0].version == 1 } else { rc == 4 && info.revision == 77 && rows.len == 1 && rows[0].version == 99 };
+        law(start + 256 + flags, flags == 0, rc == 0, post);
+    }
 }

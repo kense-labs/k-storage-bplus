@@ -14,6 +14,7 @@ fn main() {
     for i in 16 { let n = (random_seed() % (old.len as u64)) as i64; assert(write_file_atomic(path, old[..n])); var cut = str(""); assert(read_file(path, cut) && storage_bplus::find_value(cut, "d", buf) == 4 && buf == "keep"); }
     assert(write_file_atomic(path, old)); rows[1].key = "a"; assert(storage_bplus::save(path, rows, 4) == 3);
     var replay = str(""); assert(read_file(path, replay) && replay == old && storage_bplus::find_value(replay, "d", buf) == 0 && buf[4..] == big[..]);
+    recover_file(path);
     assert(storage_bplus::bplus_diagnostic(4) == "invalid snapshot"); print("E2E OK");
 }
 
@@ -42,5 +43,23 @@ fn check_image(raw: const u8[:], rows: const storage_bplus::Entry[:]) {
         if i == 7 { bytes[base + 24] = 3; }
         if i == 8 { bytes[3 * 4096 + 35] = 2; }
         assert(storage_bplus::scan_pages(bytes, "key", records, info) == 4 && records.len == rows.len && info.tx == 3 && raw[records[0].key..records[0].value] == "a");
+    }
+}
+fn recover_file(path: const u8[:]) {
+    let records = [
+        storage_bplus::Entry { "\0\0\0\0\0\0\0\x02_\0\0\0\0\0\0\0\0", "\x0a\x01z\x10\x02\x18\x02\x20\x01" },
+        storage_bplus::Entry { "\0\0\0\0\0\0\0\x02_\0\0\0\0\0\0\0\x01", "\x0a\x01a\x10\x02\x18\x02\x20\x01\x2a\x03a\0b" },
+        storage_bplus::Entry { "\0\0\0\0\0\0\0\x03_\0\0\0\0\0\0\0\0t", "\x0a\x01z" },
+        storage_bplus::Entry { "\0\0\0\0\0\0\0\x04_\0\0\0\0\0\0\0\0", "\x0a\x01z\x10\x04\x18\x04\x20\x01" },
+    ];
+    assert(storage_bplus::save(path, records, 4) == 0);
+    var raw = str(""); assert(read_file(path, raw));
+    var rows: storage_bplus::Live[>..] = []; var info = storage_bplus::Status { .. };
+    assert(storage_bplus::recover_etcd(raw, rows, info) == 0 && info.count == 2 && info.revision == 4);
+    let a = rows[0]; let z = rows[1];
+    assert(raw[a.key..a.stop] == "a" && raw[a.value..a.end] == "a\0b" && a.modified == 2);
+    assert(raw[z.key..z.stop] == "z" && z.value == z.end && z.created == 4 && z.version == 1);
+    for i in 32 {
+        assert(storage_bplus::recover_etcd(raw[..raw.len - i - 1], rows, info) == 4 && rows.len == 2 && info.revision == 4);
     }
 }

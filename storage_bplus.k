@@ -63,7 +63,7 @@ fn build(rows: const Entry[:], fanout: i64, out: u8[>..]&) -> i64 {
             put(data, e, 4, pos - e); put(data, e + 4, 4, key.len); put(data, e + 8, 8, data.len / 4096); copy_at(data, pos, key); pos += key.len;
             leaf(data, rows[cuts[k]..cuts[k + 1]]); }
     }
-    meta(data[..4096], 0, data.len / 4096); meta(data[4096..8192], 1, data.len / 4096); let digest = bplus_sha::sha256(data); data.append(digest); out.clear(); out.append(data); return 0;
+    meta(data[..4096], 0, data.len / 4096); meta(data[4096..8192], 1, data.len / 4096); let digest = snapshot_digest(data); data.append(digest); out.clear(); out.append(data); return 0;
 }
 fn save(path: const u8[:], rows: const Entry[:], fanout: i64) -> i64 {
     if path.len == 0 || contains(path, 0) { return 6; } var data = str(""); let rc = build(rows, fanout, data); if rc != 0 { return rc; }
@@ -71,7 +71,7 @@ fn save(path: const u8[:], rows: const Entry[:], fanout: i64) -> i64 {
 }
 fn find_value(data: const u8[:], key: const u8[:], out: u8[>..]&) -> i64 {
     if data.len < 20512 || data.len > 3145760 || data.len % 4096 != 32 { return 4; }
-    let end = data.len - 32; let hash = bplus_sha::sha256(data[..end]); if hash[..] != data[end..] { return 4; }
+    let end = data.len - 32; let hash = snapshot_digest(data[..end]); if hash[..] != data[end..] { return 4; }
     var header: u8[4096] = [0; 4096]; for id in 2 { meta(header, id, end / 4096); if data[id * 4096..id * 4096 + 4096] != header[..] { return 4; } }
     if data[12320..12323] != "key" || get(data, 12323, 8) != 4 { return 4; }
     var page = 4; var found = -1; var len = 0;
@@ -170,7 +170,7 @@ fn scan_bucket(data: const u8[:], name: const u8[:], out: Record[>..]&, info: Im
     if name.len < 1 || name.len > 32768 { return 2; }
     if data.len < 4128 || data.len > 67108896 { return 4; }
     let end = data.len - 32;
-    let digest = bplus_sha::sha256(data[..end]);
+    let digest = snapshot_digest(data[..end]);
     if digest[..] != data[end..] { return 4; }
     return scan_pages(data[..end], name, out, info);
 }
@@ -197,3 +197,143 @@ fn scan_pages(data: const u8[:], name: const u8[:], out: Record[>..]&, info: Ima
     if !found { return 5; }
     out.clear(); out.append(rows); info = meta; return 0;
 }
+
+// Offsets refer to the sealed input. Only the latest non-deleted revision survives.
+struct Live { key: i64 = 0, stop: i64 = 0, value: i64 = 0, end: i64 = 0, created: i64 = 0, modified: i64 = 0, version: i64 = 0, lease: i64 = 0 }
+struct Status { checksum: u32 = 0, revision: i64 = 0, count: i64 = 0, bytes: i64 = 0, version: u8[..64] = "" }
+fn mark_free(data: const u8[:], m: const Image&, used: u8[:]) -> bool {
+    if m.freelist < 2 || m.freelist >= m.pages || m.size < 1024 || m.pages != data.len / m.size || used.len != m.pages { return false; }
+    let start = m.freelist * m.size;
+    if get(data, start, 8) != m.freelist || get(data, start + 8, 2) != 16 { return false; }
+    let blocks = 1 + get(data, start + 12, 4);
+    if blocks > m.pages - m.freelist { return false; }
+    for i in blocks { used[m.freelist + i] = 1; }
+    var n = get(data, start + 10, 2);
+    var pos = start + 16;
+    if n == 65535 { n = get(data, pos, 8); pos += 8; if n < 65535 { return false; } }
+    if n > m.pages - 2 || n > (start + blocks * m.size - pos) / 8 { return false; }
+    var prior = 1;
+    for i in n {
+        let page = get(data, pos + i * 8, 8);
+        if page <= prior || page >= m.pages || used[page] != 0 { return false; }
+        used[page] = 1; prior = page;
+    }
+    return true;
+}
+fn crc_step(state: u32, data: const u8[:], table: const u32[:]) -> u32 {
+    var h = state;
+    for c in data { h = (h >> 8) ^ table[((h ^ c) & 255) as i64]; }
+    return h;
+}
+fn unsigned_field(data: const u8[:], pos: i64&, stop: i64) -> i64 {
+    var x: i64 = 0;
+    for j in 9 {
+        if pos < 0 || pos >= stop || stop > data.len { return -1; }
+        let b = data[pos]; pos += 1; x |= ((b & 127) as i64) << (7 * j);
+        if b < 128 { return x; }
+    }
+    return -1;
+}
+fn unpack_revision(data: const u8[:], r: Record, item: Live&) -> bool {
+    let n = r.value - r.key;
+    if r.key < 0 || r.end > data.len || r.value >= r.end || (n != 17 && n != 18) || data[r.key + 8] != 95 || data[r.key] >= 128 || data[r.key + 9] >= 128 { return false; }
+    let dead = n == 18;
+    if dead && data[r.value - 1] != 116 { return false; }
+    var main_id: i64 = 0;
+    for i in 8 { main_id = (main_id << 8) | data[r.key + i]; }
+    if main_id < 1 { return false; }
+    var row = Live { modified: main_id, .. };
+    var pos = r.value; var mask = 0;
+    while pos < r.end {
+        let tag = unsigned_field(data, pos, r.end);
+        if tag != 10 && tag != 16 && tag != 24 && tag != 32 && tag != 42 && tag != 48 { return false; }
+        let bit = 1 << (tag >> 3);
+        if (mask & bit) != 0 { return false; } mask |= bit;
+        let x = unsigned_field(data, pos, r.end); if x < 0 { return false; }
+        if tag == 10 || tag == 42 {
+            if x > r.end - pos { return false; }
+            if tag == 10 { row.key = pos; row.stop = pos + x; } else { row.value = pos; row.end = pos + x; }
+            pos += x;
+        } else if tag == 16 { row.created = x; } else if tag == 24 { if x != main_id { return false; } }
+        else if tag == 32 { row.version = x; } else { row.lease = x; }
+    }
+    if row.stop <= row.key { return false; }
+    if dead { if mask != 2 { return false; } }
+    else if (mask & 30) != 30 || row.created < 1 || row.created > main_id || row.version < 1 { return false; }
+    item = row; return true;
+}
+// Stable order preserves the last subrevision of a key, including tombstones.
+fn latest(data: const u8[:], history: Live[>..]&, out: Live[>..]&) {
+    var tmp: Live[>..] = [];
+    var width = 1;
+    while width < history.len {
+        tmp.clear();
+        var start = 0;
+        while start < history.len {
+            let mid = min(start + width, history.len); let end = min(mid + width, history.len);
+            var a = start; var b = mid;
+            while a < mid || b < end {
+                var left = b == end;
+                if a < mid && b < end {
+                    let x = history[a]; let y = history[b];
+                    left = order(data[x.key..x.stop], data[y.key..y.stop]) <= 0;
+                }
+                if left { tmp.push(history[a]); a += 1; } else { tmp.push(history[b]); b += 1; }
+            }
+            start = end;
+        }
+        history.clear(); history.append(tmp); width *= 2;
+    }
+    out.clear();
+    for i in history.len {
+        let x = history[i];
+        if x.version == 0 { continue; }
+        if i + 1 < history.len { let y = history[i + 1]; if data[x.key..x.stop] == data[y.key..y.stop] { continue; } }
+        out.push(x);
+    }
+}
+fn recover_etcd(sealed: const u8[:], out: Live[>..]&, status: Status&) -> i64 {
+    if sealed.len < 4128 || sealed.len > 67108896 { return 4; }
+    let data = sealed[..sealed.len - 32];
+    let digest = snapshot_digest(data); if digest[..] != sealed[data.len..] { return 4; }
+    var m = Image { .. };
+    if !snapshot_meta(data, m) { return 4; }
+    var used = str(""); for i in m.pages { used.push(0); }
+    if m.freelist != -1 && !mark_free(data, m, used) { return 4; }
+    var dirs: Record[>..] = [];
+    if !walk(data, m, m.root, 0, 0, 0, used, dirs) { return 4; }
+    var table: u32[256] = [0; 256];
+    for i in 256 {
+        var v = i as u32;
+        for j in 8 { v = if (v & 1) != 0 { (v >> 1) ^ 0x82f63b78 } else { v >> 1 }; }
+        table[i] = v;
+    }
+    var h: u32 = 0xffffffff;
+    var report = Status { bytes: data.len, .. };
+    var found = false; var history: Live[>..] = []; var rows: Record[>..] = [];
+    for d in dirs {
+        if !d.bucket { return 4; }
+        let name = data[d.key..d.value]; h = crc_step(h, name, table);
+        let page = get(data, d.value, 8);
+        if page != 0 && d.end - d.value != 16 { return 4; }
+        rows.clear();
+        if !walk(data, m, page, d.value + 16, d.end, 0, used, rows) { return 4; }
+        if name == "key" { found = true; }
+        for r in rows {
+            if r.bucket { return 4; }
+            h = crc_step(h, data[r.key..r.end], table);
+            if name == "meta" && data[r.key..r.value] == "storageVersion" {
+                if r.end - r.value > 64 { return 4; } report.version.append(data[r.value..r.end]);
+            }
+            if name == "key" {
+                var item = Live { .. }; if !unpack_revision(data, r, item) { return 4; }
+                report.revision = item.modified; history.push(item);
+            }
+        }
+    }
+    if !found { return 5; }
+    if m.freelist != -1 { for i in 2..m.pages { if used[i] == 0 { return 4; } } }
+    latest(data, history, out);
+    report.count = out.len; report.checksum = h ^ 0xffffffff; status = report; return 0;
+}
+fn snapshot_digest(data: const u8[:]) -> u8[32] { return bplus_sha::sha256(data); }
