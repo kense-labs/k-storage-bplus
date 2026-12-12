@@ -16,6 +16,7 @@ fn main() {
         law(k, want, rc == 0, if want { out.left == best && out.separator[..] == names[best] } else { out.left == -1 && out.separator[..] == "prior" }); k += 1;
     } } }
     page_cases();
+    offline_cases();
 }
 
 fn page_cases() {
@@ -303,4 +304,50 @@ fn lease_cases() {
         }
         law(index, want, rc == 0, post); index += 1;
     } } }
+}
+fn offline_cases() {
+    var idx = 3185;
+    let buckets = [storage_bplus::Entry { "key", "\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" },
+                   storage_bplus::Entry { "meta", "\x05\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" }];
+    let entries = [
+        storage_bplus::Entry { "\0\0\0\0\0\0\0\x02_\0\0\0\0\0\0\0\0", "\x0a\x01a\x10\x02\x18\x02\x20\x01" },
+        storage_bplus::Entry { "\0\0\0\0\0\0\0\x03_\0\0\0\0\0\0\0\0", "\x0a\x02ab\x10\x03\x18\x03\x20\x01" },
+        storage_bplus::Entry { "\0\0\0\0\0\0\0\x04_\0\0\0\0\0\0\0\0t", "\x0a\x01a" },
+    ];
+    let keys = ["a", "ab", "z"];
+    for issue in 8 {
+        var raw = str("");
+        for i in 2 { storage_bplus::allocate(raw, i, 4, 0, 4096); storage_bplus::meta(raw[i * 4096..], i, 6); }
+        storage_bplus::allocate(raw, 2, 16, 0, 4096); storage_bplus::leaf(raw, buckets);
+        for j in 2 { raw[3 * 4096 + 16 + j * 16] = 1; }
+        storage_bplus::leaf(raw, entries);
+        let index = if issue == 3 { "\0\0\0\0\0\0\0\0" } else if issue == 4 { "x" } else { "\0\0\0\0\0\0\0\x09" };
+        let field = if issue == 2 { "scheduledCompactRev" } else { "finishedCompactRev" };
+        let rev = if issue == 5 { "bad" } else { "\0\0\0\0\0\0\0\x03_\0\0\0\0\0\0\0\0" };
+        let meta = [storage_bplus::Entry { "consistent_index", index }, storage_bplus::Entry { field, rev }];
+        storage_bplus::leaf(raw, meta[..(if issue == 0 { 1 } else { 2 })]);
+        storage_bplus::allocate(raw, 6, 0, 0, 4096);
+        if issue == 6 { raw[72] ^= 1; }
+        if issue == 7 { raw.push(1); }
+        for at in 6 { for prefix in 2 { for key in 3 {
+            var rows: storage_bplus::Live[>..] = []; rows.push(storage_bplus::Live { version: 77, .. });
+            var info = storage_bplus::Offline { current: 88, .. };
+            let rc = storage_bplus::offline_range(raw, keys[key], prefix == 1, at, rows, info);
+            let now = if at == 0 { 4 } else { at };
+            let has_a = key == 0 && (now == 2 || now == 3);
+            let has_ab = (key == 1 || (key == 0 && prefix == 1)) && now >= 3;
+            var count = 0; if has_a { count += 1; } if has_ab { count += 1; }
+            var want = 0;
+            if issue >= 3 { want = 4; } else if at == 5 { want = 7; }
+            else if issue > 0 && now < 3 { want = 8; }
+            else if prefix == 0 && count == 0 { want = 5; }
+            var post = rows.len == 1 && rows[0].version == 77 && info.current == 88;
+            if want == 0 {
+                post = info.current == 4 && info.bytes == 24576 && info.consistent == 9 && rows.len == count;
+                if has_a { post = post && raw[rows[0].key..rows[0].stop] == "a"; }
+                if has_ab { post = post && raw[rows[count - 1].key..rows[count - 1].stop] == "ab"; }
+            }
+            law(idx, want == 0, rc == 0, post && rc == want); idx += 1;
+        } } }
+    }
 }

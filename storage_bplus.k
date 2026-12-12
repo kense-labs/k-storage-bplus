@@ -5,7 +5,7 @@ import .internal.bplus_sha;
 struct Entry { key: const u8[:], value: const u8[:], }
 struct Split { left: i64 = 0, separator: u8[..128] = "", }
 fn bplus_diagnostic(rc: i64) -> const u8[:] {
-    if rc == 0 { return "ok"; } if rc == 1 { return "invalid node size"; } if rc == 2 { return "invalid record"; } if rc == 3 { return "unordered keys"; } if rc == 4 { return "invalid snapshot"; } if rc == 5 { return "not found"; } return "file error";
+    if rc == 0 { return "ok"; } if rc == 1 { return "invalid node size"; } if rc == 2 { return "invalid record"; } if rc == 3 { return "unordered keys"; } if rc == 4 { return "invalid snapshot"; } if rc == 5 { return "not found"; } if rc == 7 { return "future revision"; } if rc == 8 { return "compacted revision"; } return "file error";
 }
 fn order(a: const u8[:], b: const u8[:]) -> i64 {
     for i in min(a.len, b.len) { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 }; } } return a.len - b.len;
@@ -530,4 +530,55 @@ fn recover_leases(sealed: const u8[:], out: Live[>..]&, grants: Grant[>..]&, sta
         table[lo].attached += 1;
     }
     out.clear(); out.append(live); grants.clear(); grants.append(table); status = state; return 0;
+}
+
+// Read a stopped etcd member/snap/db, not a SHA-256 sealed snapshot.
+// A bbolt file may contain unused preallocated pages after the high water mark.
+struct Offline { consistent: u64 = 0, current: i64 = 1, compact: i64 = 0, bytes: i64 = 0 }
+fn offline_range(data: const u8[:], key: const u8[:], prefix: bool, revision: i64, out: Live[>..]&, info: Offline&) -> i64 {
+    if revision < 0 || (!prefix && key.len == 0) || key.len > 32768 { return 2; }
+    if data.len < 4096 || data.len > 67108864 { return 4; }
+    let size = get(data, 24, 4);
+    var a = Image { .. }; var b = Image { .. };
+    if !read_meta(data, size, 0, a) || !read_meta(data, size, 1, b) { return 4; }
+    let top = if a.tx > b.tx { a.pages } else { b.pages };
+    let raw = data[..top * size];
+    var state = Offline { bytes: raw.len, .. }; var image = Image { .. };
+    var metadata: Record[>..] = [];
+    if scan_pages(raw, "meta", metadata, image) != 0 { return 4; }
+    for item in metadata {
+        if item.bucket { return 4; }
+        let name = raw[item.key..item.value]; let payload = raw[item.value..item.end];
+        if name == "consistent_index" {
+            if payload.len != 8 { return 4; }
+            for c in payload { state.consistent = (state.consistent << 8) | c; }
+        } else if name == "finishedCompactRev" || name == "scheduledCompactRev" {
+            if payload.len != 17 || payload[8] != 95 || payload[0] >= 128 { return 4; }
+            var at = 0; for c in payload[..8] { at = (at << 8) | c; }
+            if at > state.compact { state.compact = at; }
+        }
+    }
+    if state.consistent == 0 { return 4; }
+    state.current = max(state.current, state.compact);
+    var rows: Record[>..] = [];
+    if scan_pages(raw, "key", rows, image) != 0 { return 4; }
+    var history: Live[>..] = [];
+    let upper = str(key, "\xff");
+    for row in rows {
+        var item = Live { .. };
+        if row.bucket || !unpack_revision(raw, row, item) { return 4; }
+        state.current = max(state.current, item.modified);
+        if revision > 0 && item.modified > revision { continue; }
+        let name = raw[item.key..item.stop];
+        if prefix {
+            if order(name, key) < 0 || order(name, upper) >= 0 { continue; }
+        } else if name != key { continue; }
+        history.push(item);
+    }
+    if revision > state.current { return 7; }
+    if revision > 0 && revision < state.compact { return 8; }
+    var result: Live[>..] = [];
+    latest(raw, history, result);
+    if !prefix && result.len == 0 { return 5; }
+    out.clear(); out.append(result); info = state; return 0;
 }

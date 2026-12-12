@@ -15,6 +15,7 @@ fn main() {
     assert(write_file_atomic(path, old)); rows[1].key = "a"; assert(storage_bplus::save(path, rows, 4) == 3);
     var replay = str(""); assert(read_file(path, replay) && replay == old && storage_bplus::find_value(replay, "d", buf) == 0 && buf[4..] == big[..]);
     recover_file(path);
+    padded(path);
     assert(storage_bplus::bplus_diagnostic(4) == "invalid snapshot"); print("E2E OK");
 }
 
@@ -62,4 +63,26 @@ fn recover_file(path: const u8[:]) {
     for i in 32 {
         assert(storage_bplus::recover_etcd(raw[..raw.len - i - 1], rows, info) == 4 && rows.len == 2 && info.revision == 4);
     }
+}
+fn padded(path: const u8[:]) {
+    var db = str("");
+    for i in 2 { storage_bplus::allocate(db, i, 4, 0, 4096); storage_bplus::meta(db[i * 4096..], i, 6); }
+    storage_bplus::allocate(db, 2, 16, 0, 4096);
+    let dirs = [storage_bplus::Entry { "key", "\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" },
+                storage_bplus::Entry { "meta", "\x05\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" }];
+    storage_bplus::leaf(db, dirs); db[12304] = 1; db[12320] = 1;
+    let rows = [storage_bplus::Entry { "\0\0\0\0\0\0\0\x02_\0\0\0\0\0\0\0\0", "\x0a\x02ab\x10\x02\x18\x02\x20\x01\x2a\x01x" },
+                storage_bplus::Entry { "\0\0\0\0\0\0\0\x02_\0\0\0\0\0\0\0\x01", "\x0a\x02a\xff\x10\x02\x18\x02\x20\x01" }];
+    storage_bplus::leaf(db, rows);
+    let metadata = [storage_bplus::Entry { "consistent_index", "\0\0\0\0\0\0\0\x07" }];
+    storage_bplus::leaf(db, metadata);
+    storage_bplus::allocate(db, 6, 0, 0, 8192);
+    assert(write_file_atomic(path, db));
+    var raw = str(""); assert(read_file(path, raw));
+    var result: storage_bplus::Live[>..] = []; var state = storage_bplus::Offline { .. };
+    assert(storage_bplus::offline_range(raw, "a", true, 0, result, state) == 0 && state.consistent == 7 && state.current == 2);
+    assert(result.len == 1 && raw[result[0].value..result[0].end] == "x");
+    assert(storage_bplus::offline_range(raw, "a\xff", false, 2, result, state) == 0 && result.len == 1);
+    assert(storage_bplus::offline_range(raw, "a", false, 0, result, state) == 5 && result.len == 1);
+    assert(storage_bplus::offline_range(raw[..20480], "a", true, 0, result, state) == 4 && result.len == 1);
 }
