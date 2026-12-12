@@ -35,3 +35,11 @@ recover_etcd(sealed, out, status) 接收带 SHA-256 尾部的独立快照。成�
 prepare_single(sealed, hex, member, out, status) 要求来自同一成员的完整快照。hex 为无前导零的小写十六进制成员 ID，member 为 k-storage-wal 的 voter 生成的规范 JSON。只支持一个投票成员、无已移除成员、完全匹配的成员身份和单投票者 confState。调用方须保证来源可信并在隔离环境停用旧实例。
 
 成功返回 0，输出去除传输摘要的数据库，将 consistent_index、term 重置为大端 1，去掉原成员的 clientURLs 后缀并保留 MVCC 页。status 描述原始快照。失败保持输出，2 表示参数错误，4 表示快照结构、成员或元数据不符，5 表示缺失 key 桶。未实现成员迁移、版本升级或修订号提升。
+
+## 更换投票组并重建数据库
+
+prepare_group(sealed, members, out, status) 接收通过 k-storage-wal 的 plan 验证的 1–5 个投票成员。每个 Entry 由对应 voter 的 hex 和 member 构成，按无符号 ID 递增。调用方须使用该生成器提供的规范 JSON。本函数检查 ID、顺序和 JSON 前缀，不对地址、名称或任意 JSON 提供完整语义校验。
+
+重建顶层目录和扁平桶，保留桶序号、MVCC 键值及其他业务记录，替换 members，清空 members_removed，重写 confState、term 与 consistent_index。新任期为 1，新提交索引为投票成员数。成功返回 0，out 为无摘要的 4096 字节页数据库，status 描述输入快照。失败保持输出，返回 2 表示成员列表错误，4 表示输入结构、元数据或输出限制错误，5 表示缺少 key 桶。
+
+输入沿用 recover_etcd 限制。顶层最多 128 个桶，输出最多 64 MiB，每桶至多一层分支和 65535 个叶节点。未实现嵌套桶、learner、修订提升或在线迁移。准备完成后用相同的投票组为每个成员生成独立 WAL 目录。

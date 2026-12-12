@@ -379,3 +379,111 @@ fn prepare_single(sealed: const u8[:], hex: const u8[:], member: const u8[:], ou
     for start in [ci, term] { for j in 7 { db[start + j] = 0; } db[start + 7] = 1; }
     out.clear(); out.append(db); status = state; return 0;
 }
+
+// Compact a flat bucket into 4 KiB leaves, with one branch for large buckets.
+fn compact_bucket(db: u8[>..]&, items: const Entry[:]) -> bool {
+    if items.len > 262144 || db.len % 4096 != 0 { return false; }
+    var starts: i64[>..] = []; var used = 16;
+    starts.push(0);
+    for i in items.len {
+        let row = items[i];
+        if row.key.len < 1 || row.key.len > 32768 || row.value.len > 67108864 { return false; }
+        if i > 0 && order(items[i - 1].key, row.key) >= 0 { return false; }
+        let size = 16 + row.key.len + row.value.len;
+        if used + size > 4096 && i > starts[starts.len - 1] && (i - starts[starts.len - 1] >= 2 || used > 4096) {
+            starts.push(i); used = 16;
+        }
+        used += size;
+    }
+    let groups = starts.len;
+    if groups > 65535 { return false; }
+    starts.push(items.len);
+    let base = db.len; var pos = base + 16 + 16 * groups;
+    if groups > 1 {
+        var size = pos - base;
+        for i in groups { size += items[starts[i]].key.len; }
+        if base + size > 67108864 { return false; }
+        allocate(db, base / 4096, 1, groups, size);
+    }
+    for i in groups {
+        if groups > 1 {
+            let k = items[starts[i]].key; let e = base + 16 + 16 * i;
+            put(db, e, 4, pos - e); put(db, e + 4, 4, k.len); put(db, e + 8, 8, db.len / 4096);
+            copy_at(db, pos, k); pos += k.len;
+        }
+        leaf(db, items[starts[i]..starts[i + 1]]);
+        if db.len > 67108864 { return false; }
+    }
+    return true;
+}
+// Membership entries from storage_wal::plan, in increasing unsigned ID order.
+fn prepare_group(sealed: const u8[:], members: const Entry[:], out: u8[>..]&, status: Status&) -> i64 {
+    if members.len == 0 || members.len > 5 { return 2; }
+    var conf = str("{\"voters\":["); var last: u64 = 0;
+    var sorted: Entry[>..] = [];
+    for i in members.len {
+        let row = members[i]; let hex = row.key;
+        if hex.len < 1 || hex.len > 16 || hex[0] == 48 || row.value.len > 256 { return 2; }
+        var id: u64 = 0;
+        for c in hex {
+            if c >= 48 && c <= 57 { id = (id << 4) | (c - 48); } else if c >= 97 && c <= 102 { id = (id << 4) | (c - 87); } else { return 2; }
+        }
+        let prefix = str("{\"id\":", id, ",\"peerURLs\":[\"");
+        if id <= last || row.value.len <= prefix.len || row.value[..prefix.len] != prefix[..] || row.value[row.value.len - 1] != 125 { return 2; }
+        if i > 0 { conf.push(44); } conf.append(str(id)); last = id;
+        sorted.push(row); var j = i;
+        while j > 0 && order(sorted[j - 1].key, row.key) > 0 { sorted[j] = sorted[j - 1]; j -= 1; }
+        sorted[j] = row;
+    }
+    conf.append("],\"auto_leave\":false}");
+    var state = Status { .. }; var live: Live[>..] = [];
+    let rc = recover_etcd(sealed, live, state); if rc != 0 { return rc; }
+    let data = sealed[..state.bytes]; var m = Image { .. }; if !snapshot_meta(data, m) { return 4; }
+    var used = str(""); for j in m.pages { used.push(0); }
+    var dirs: Record[>..] = [];
+    if !walk(data, m, m.root, 0, 0, 0, used, dirs) || dirs.len > 128 { return 4; }
+    var db = str("");
+    for i in 2 { allocate(db, i, 4, 0, 4096); }
+    allocate(db, 2, 16, 0, 4096);
+    var total = 16 + 32 * dirs.len;
+    for d in dirs { total += d.value - d.key; }
+    allocate(db, 3, 2, dirs.len, total);
+    var pos = 3 * 4096 + 16 + dirs.len * 16;
+    var ci: u8[8] = [0; 8]; ci[7] = members.len as u8;
+    let term = "\0\0\0\0\0\0\0\x01";
+    var flags = 0;
+    var rows: Record[>..] = [];
+    for i in dirs.len {
+        let d = dirs[i]; let name = data[d.key..d.value];
+        let e = 3 * 4096 + 16 + 16 * i;
+        put(db, e, 4, 1); put(db, e + 4, 4, pos - e); put(db, e + 8, 4, name.len); put(db, e + 12, 4, 16);
+        copy_at(db, pos, name); pos += name.len; put(db, pos, 8, db.len / 4096);
+        copy_at(db, pos + 8, data[d.value + 8..d.value + 16]); pos += 16;
+        if name == "members" {
+            if !compact_bucket(db, sorted) { return 4; } flags |= 1; continue;
+        }
+        if name == "members_removed" {
+            allocate(db, db.len / 4096, 2, 0, 4096); flags |= 2; continue;
+        }
+        rows.clear();
+        if !walk(data, m, get(data, d.value, 8), d.value + 16, d.end, 0, used, rows) { return 4; }
+        var items: Entry[>..] = [];
+        for r in rows {
+            let k = data[r.key..r.value];
+            if name == "meta" {
+                if k == "term" || k == "consistent_index" {
+                    if r.end - r.value != 8 { return 4; }
+                    if k == "term" { items.push(Entry { k, term }); flags |= 4; }
+                    else { items.push(Entry { k, ci[..] }); flags |= 8; }
+                    continue;
+                }
+                if k == "confState" { items.push(Entry { k, conf[..] }); flags |= 16; continue; }
+            }
+            items.push(Entry { k, data[r.value..r.end] });
+        }
+        if !compact_bucket(db, items) { return 4; }
+    }
+    if flags != 31 || db.len > 67108864 { return 4; }
+    meta(db[..4096], 0, db.len / 4096); meta(db[4096..8192], 1, db.len / 4096);
+    out.clear(); out.append(db); status = state; return 0;
+}
