@@ -49,3 +49,11 @@ prepare_group(sealed, members, out, status) 接收通过 k-storage-wal 的 plan 
 recover_leases(sealed, out, grants, status) 在 recover_etcd 基础上读取 lease 桶。Grant 包含正 i64 id、授予秒数 ttl、持久化检查点 remaining 和当前绑定键数 attached。remaining 为 0 表示无有效检查点，不表示已过期。仅将当前存活键计入绑定。历史版本可以引用已撤销的租约。
 
 校验八字节大端键与消息 ID 相同、授予期限 1–9000000000 秒、检查点在 0 到授予期限之间，字段不重复。存活键若引用缺失的租约则返回 4 并保持三个输出。无 lease 桶且没有存活引用时允许通过。prepare_single 和 prepare_group 在生成数据库前执行上述检查。K 不推断墙钟到期时间，恢复后的计时和到期删除由运行实例执行。
+
+## K3s 离线成员库
+
+offline_range(data, key, prefix, revision, out, info) 读取静止的 member/snap/db 副本。输入上限 64 MiB，允许 bbolt 在高水位之后预分配整页。要求双元数据页有效、事务号相邻、meta 表中 consistent_index 为非零的八字节大端值。原始成员文件没有传输摘要，带摘要快照继续使用 recover_etcd。
+
+prefix 为真时采用 K3s 本地 Store.List 的半开区间，从 key 到 key 拼接 0xff，结果按原始键排序。为假时按完整键查找。revision 为 0 读取最新状态，正数读取该版本末尾的状态。取已完成和已调度压实版本的最大值作为历史下限。输出 Live 偏移量仅对调用方保留的原始 data 有效。Offline 包含一致性索引、当前修订号、压实下限和逻辑文件长度。
+
+返回 0 成功，2 参数非法，4 文件损坏或缺少必要结构，5 精确查找无结果，7 未来版本，8 已压实。失败不修改 out 和 info。只读扫描 key、meta 所需页，不做 WAL 重放、文件锁、未引用页校验或损坏页修复。
