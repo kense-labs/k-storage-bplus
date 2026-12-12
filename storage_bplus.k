@@ -109,7 +109,7 @@ fn read_meta(data: const u8[:], size: i64, id: i64, out: Image&) -> bool {
     for c in page[16..72] { sum ^= c; sum *= 1099511628211; }
     for i in 8 { if page[72 + i] != (sum >> (8 * i)) as! u8 { return false; } }
     let top = get(page, 56, 8); let root = get(page, 32, 8); let free = get(page, 48, 8); let tx = get(page, 64, 8);
-    if top < 4 || top > data.len / size || root < 2 || root >= top || tx < 0 || (tx & 1) != id || root == free { return false; }
+    if top < 4 || top > data.len / size || root < 2 || root >= top || tx < 0 || root == free { return false; }
     if free != -1 && (free < 2 || free >= top) { return false; }
     out = Image { size, top, root, tx, free }; return true;
 }
@@ -118,6 +118,8 @@ fn snapshot_meta(data: const u8[:], out: Image&) -> bool {
     let size = get(data, 24, 4);
     var a = Image { .. }; var b = Image { .. };
     if !read_meta(data, size, 0, a) || !read_meta(data, size, 1, b) { return false; }
+    // Tx.WriteTo exports the current transaction in slot zero even for odd IDs.
+    if a.tx - b.tx != 1 && b.tx - a.tx != 1 { return false; }
     let chosen = if a.tx > b.tx { a } else { b };
     if chosen.pages * size != data.len { return false; }
     out = chosen; return true;

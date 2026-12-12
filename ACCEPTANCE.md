@@ -15,3 +15,5 @@
 tests/e2e.k 覆盖带摘要的整桶读取、跨页内容、缺桶、元页损坏、重复或循环引用、错误分隔键、坏偏移和越界溢出。所有失败路径须保留既有输出。verification/model.k 对 0–128 个键和四种分组上限逐项验证回读内容。
 
 [真实 etcd 联测](https://github.com/kense-labs/kense/tree/main/ecosystem/checks/etcd-snapshot)通过 K 客户端取得 etcd 快照，校验 key 桶全部 43 条原始修订记录、meta 与 members 桶，并由 etcdutl 独立恢复。
+
+覆盖事务号 0、1、2、3、9、10、11、12 的有序配对和四种故障组合。应接受第 0 页事务号 9、第 1 页事务号 8 的合法导出，拒绝不相邻编号、校验损坏或根页越界并保持输出。

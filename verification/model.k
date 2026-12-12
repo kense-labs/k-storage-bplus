@@ -69,4 +69,24 @@ fn page_cases() {
         }
         law(index, true, ok, post); index += 1;
     } }
+
+    var base = str(""); assert(storage_bplus::build(source[..1], 4, base) == 0);
+    let ids = [0, 1, 2, 3, 9, 10, 11, 12];
+    for first in ids { for second in ids { for flags in 4 {
+        var bytes = str(base[..base.len - 32]);
+        for slot in 2 {
+            let at = slot * 4096;
+            storage_bplus::put(bytes, at + 64, 8, if slot == 0 { first } else { second });
+            if (flags & 2) != 0 && slot == 0 { storage_bplus::put(bytes, at + 32, 8, bytes.len / 4096); }
+            var h: u64 = 14695981039346656037;
+            for c in bytes[at + 16..at + 72] { h ^= c; h *= 1099511628211; }
+            for i in 8 { bytes[at + 72 + i] = (h >> (8 * i)) as! u8; }
+        }
+        if (flags & 1) != 0 { bytes[4096 + 72] ^= 1; }
+        var info = storage_bplus::Image { tx: 77, .. };
+        let ok = storage_bplus::snapshot_meta(bytes, info);
+        let want = flags == 0 && (first + 1 == second || second + 1 == first);
+        let newest = if first > second { first } else { second };
+        law(index, want, ok, info.tx == (if want { newest } else { 77 })); index += 1;
+    } } }
 }
