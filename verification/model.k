@@ -90,6 +90,7 @@ fn page_cases() {
         law(index, want, ok, info.tx == (if want { newest } else { 77 })); index += 1;
     } } }
     replay_cases(index);
+    prepare_cases();
 }
 fn reference_crc(bytes: const u8[:]) -> u32 {
     var state: u32 = 0xffffffff;
@@ -155,5 +156,43 @@ fn replay_cases(start: i64) {
         let rc = storage_bplus::recover_etcd(data, rows, info);
         let post = if flags == 0 { info.revision == 2 && rows.len == 1 && rows[0].version == 1 } else { rc == 4 && info.revision == 77 && rows.len == 1 && rows[0].version == 99 };
         law(start + 256 + flags, flags == 0, rc == 0, post);
+    }
+}
+fn prepare_cases() {
+    let member = "{\"id\":1,\"peerURLs\":[\"http://127.0.0.1:1\"],\"name\":\"t\"}";
+    let full = "{\"id\":1,\"peerURLs\":[\"http://127.0.0.1:1\"],\"name\":\"t\",\"clientURLs\":[\"http://127.0.0.1:2\"]}";
+    let pages = [storage_bplus::Entry { "key", "\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" },
+          storage_bplus::Entry { "members", "\x05\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" },
+          storage_bplus::Entry { "members_removed", "\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" },
+          storage_bplus::Entry { "meta", "\x07\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" }];
+    for bits in 256 {
+        var raw = str("");
+        for i in 2 { storage_bplus::allocate(raw, i, 4, 0, 4096); storage_bplus::meta(raw[i * 4096..], i, 8); }
+        storage_bplus::allocate(raw, 2, 16, 0, 4096);
+        storage_bplus::leaf(raw, pages);
+        for j in 4 { raw[3 * 4096 + 16 + j * 16] = 1; }
+        let kv = [storage_bplus::Entry { "\0\0\0\0\0\0\0\x02_\0\0\0\0\0\0\0\0", "\x0a\x01a\x10\x02\x18\x02\x20\x01" }];
+        storage_bplus::leaf(raw, kv);
+        let members = [storage_bplus::Entry { if (bits & 1) == 0 { "1" } else { "2" }, if (bits & 2) == 0 { full } else { member } }];
+        storage_bplus::leaf(raw, members);
+        storage_bplus::leaf(raw, members[..(bits >> 2) & 1]);
+        let meta = [storage_bplus::Entry { "confState", if (bits & 8) == 0 { "{\"voters\":[1],\"auto_leave\":false}" } else { "{}" } },
+              storage_bplus::Entry { "consistent_index", if (bits & 16) == 0 { "\x01\x02\x03\x04\x05\x06\x07\x08" } else { "bad" } },
+              storage_bplus::Entry { "term", "\x08\x07\x06\x05\x04\x03\x02\x01" }];
+        storage_bplus::leaf(raw, meta[..(if (bits & 32) == 0 { 3 } else { 2 })]);
+        let digest = storage_bplus::snapshot_digest(raw); raw.append(digest);
+        if (bits & 64) != 0 { raw[raw.len - 1] ^= 1; }
+        var db = str("prior"); var status = storage_bplus::Status { revision: 99, .. };
+        let rc = storage_bplus::prepare_single(raw, if (bits & 128) == 0 { "1" } else { "01" }, member, db, status);
+        let want = bits == 0 || bits == 2;
+        var post = db[..] == "prior" && status.revision == 99;
+        if want && rc == 0 {
+            var r: storage_bplus::Record[>..] = []; var image = storage_bplus::Image { .. };
+            post = status.revision == 2 && status.count == 1 && db.len == 32768 && db[16384..20480] == raw[16384..20480];
+            post = post && storage_bplus::scan_pages(db, "members", r, image) == 0 && r.len == 1 && db[r[0].value..r[0].end] == member;
+            post = post && storage_bplus::scan_pages(db, "meta", r, image) == 0 && r.len == 3;
+            for x in r { if db[x.key..x.value] != "confState" && db[x.value..x.end] != "\0\0\0\0\0\0\0\x01" { post = false; } }
+        }
+        law(1931 + bits, want, rc == 0, post);
     }
 }

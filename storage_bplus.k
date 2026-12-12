@@ -337,3 +337,45 @@ fn recover_etcd(sealed: const u8[:], out: Live[>..]&, status: Status&) -> i64 {
     report.count = out.len; report.checksum = h ^ 0xffffffff; status = report; return 0;
 }
 fn snapshot_digest(data: const u8[:]) -> u8[32] { return bplus_sha::sha256(data); }
+
+// Keep the original single voter and the complete MVCC history. A different
+// cluster configuration requires constructing new membership buckets.
+fn prepare_single(sealed: const u8[:], hex: const u8[:], member: const u8[:], out: u8[>..]&, status: Status&) -> i64 {
+    if hex.len < 1 || hex.len > 16 || member.len < 10 || member.len > 256 { return 2; }
+    var id: u64 = 0;
+    for c in hex {
+        if c >= 48 && c <= 57 { id = (id << 4) | (c - 48); } else if c >= 97 && c <= 102 { id = (id << 4) | (c - 87); } else { return 2; }
+    }
+    let prefix = str("{\"id\":", id, ",\"peerURLs\":[\"");
+    if id == 0 || hex[0] == 48 || member.len <= prefix.len || member[..prefix.len] != prefix[..] || member[member.len - 1] != 125 { return 2; }
+    var live: Live[>..] = []; var state = Status { .. };
+    let code = recover_etcd(sealed, live, state); if code != 0 { return code; }
+    let data = sealed[..state.bytes];
+    var rows: Record[>..] = []; var info = Image { .. };
+    if scan_pages(data, "members_removed", rows, info) != 0 || rows.len != 0 { return 4; }
+    if scan_pages(data, "members", rows, info) != 0 || rows.len != 1 { return 4; }
+    let only = rows[0];
+    if data[only.key..only.value] != hex || only.end - only.value < member.len { return 4; }
+    let old = data[only.value..only.end];
+    if old != member {
+        let head = str(member[..member.len - 1], ",\"clientURLs\":[");
+        if old.len < head.len + 2 || old[..head.len] != head[..] || old[old.len - 2..] != "]}" { return 4; }
+    }
+    if scan_pages(data, "meta", rows, info) != 0 { return 4; }
+    var ci = 0; var term = 0; var voters = false;
+    for r in rows {
+        let key = data[r.key..r.value];
+        if key == "confState" { voters = data[r.value..r.end] == str("{\"voters\":[", id, "],\"auto_leave\":false}"); }
+        if key == "consistent_index" || key == "term" {
+            if r.end - r.value != 8 { return 4; }
+            if key == "term" { term = r.value; } else { ci = r.value; }
+        }
+    }
+    if !voters || ci == 0 || term == 0 { return 4; }
+    var db = str(data);
+    // A one-entry leaf stores its sole descriptor immediately before the key.
+    put(db, only.key - 4, 4, member.len); copy_at(db, only.value, member);
+    for i in only.value + member.len..only.end { db[i] = 0; }
+    for start in [ci, term] { for j in 7 { db[start + j] = 0; } db[start + 7] = 1; }
+    out.clear(); out.append(db); status = state; return 0;
+}

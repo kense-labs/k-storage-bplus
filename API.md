@@ -29,3 +29,9 @@ build 写入器仍限单个 key 桶、4096 字节页和最多 128 条记录。�
 recover_etcd(sealed, out, status) 接收带 SHA-256 尾部的独立快照。成功返回 0，按二进制键升序替换 Live 列表。使用输入的 [key, stop) 和 [value, end) 区间读取键和值，保留输入直至使用完毕。created、modified、version、lease 为最新记录中的创建修订、修改修订、版本和租约号。Status 含按目录顺序对桶名与每对键值计算的 CRC32C checksum、最后主修订 revision、存活键数 count、无尾部的 bytes、原始 storageVersion 字节 version。空历史的 revision 为 0。失败返回 4 或缺少 key 桶时的 5，保持原输出。snapshot_digest 仅计算输入字节的 SHA-256。
 
 要求扁平桶，检查所有桶间页引用互斥。若存在持久化空闲列表，还要求顺序、范围和页覆盖正确。无持久化列表时不判断不可达页是否空闲。限制同 scan_bucket，另限存储版本 64 字节、MVCC 键为 17 字节或尾随 t 的 18 字节、protobuf 为六个已知字段的非重复子集、非负有符号 64 位范围，墓碑仅含键。保留租约号但不重启租约，不验证历史因果一致性和存储版本语义，不重建 WAL、集群成员或服务目录。
+
+## 单成员数据库准备
+
+prepare_single(sealed, hex, member, out, status) 要求来自同一成员的完整快照。hex 为无前导零的小写十六进制成员 ID，member 为 k-storage-wal 的 voter 生成的规范 JSON。只支持一个投票成员、无已移除成员、完全匹配的成员身份和单投票者 confState。调用方须保证来源可信并在隔离环境停用旧实例。
+
+成功返回 0，输出去除传输摘要的数据库，将 consistent_index、term 重置为大端 1，去掉原成员的 clientURLs 后缀并保留 MVCC 页。status 描述原始快照。失败保持输出，2 表示参数错误，4 表示快照结构、成员或元数据不符，5 表示缺失 key 桶。未实现成员迁移、版本升级或修订号提升。
