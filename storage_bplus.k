@@ -79,7 +79,7 @@ fn find_value(data: const u8[:], key: const u8[:], out: u8[>..]&) -> i64 {
         if page < 4 || page >= end / 4096 { return 4; } let at = page * 4096;
         let kind = get(data, at + 8, 2); let count = get(data, at + 10, 2); let stop = at + 4096 * (1 + get(data, at + 12, 4));
         if get(data, at, 8) != page || stop > end || count > 128 || at + 16 + count * 16 > stop { return 4; }
-        let branch = kind == 1; if (branch && (depth != 0 || count < 2)) || (!branch && kind != 2) { return 4; }
+        let branch = kind == 1; if branch && depth != 0 { break; } if (branch && count < 2) || (!branch && kind != 2) { return 4; }
         var pos = at + 16 + 16 * count; var previous = str(""); var next = -1;
         for i in count {
             let e = at + 16 + 16 * i; let q = if branch { e } else { e + 4 };

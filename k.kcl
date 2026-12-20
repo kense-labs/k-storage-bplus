@@ -1,6 +1,6 @@
 package {
     name = "storage_bplus"
-    version = "0.2.0"
+    version = "0.2.1"
     license = "MIT"
     edition = "2026"
     description = "K0669 K 磁盘多路索引 (数据与存储 / 存储引擎)"
