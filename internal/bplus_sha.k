@@ -23,16 +23,27 @@ struct Sha256 {
     total_bytes: u64    = 0,
 }
 
-fn sha256_init() -> Sha256 {
+inline fn sha256_init() -> Sha256 {
     return Sha256 { .. };
 }
 
-fn sha256_block(st: Sha256&, blk: const u8[:]) {
+inline fn sha256_step(a: u32, b: u32, c: u32, d: u32&, e: u32, f: u32, g: u32, h: u32&, kw: u32) {
+    let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+    let ch = g ^ (e & (f ^ g));
+    let t1 = h + s1 + ch + kw;
+    let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+    let maj = (a & b) | (c & (a | b));
+    d = d + t1;
+    h = t1 + s0 + maj;
+}
+
+inline fn sha256_block(st: Sha256&, blk: const u8[:]) {
+    let b64 = blk[..64];
     var w: u32[64] = [0; 64];
     for i in 16 {
         let j = i * 4;
-        w[i] = ((blk[j] as u32) << 24) | ((blk[j + 1] as u32) << 16) |
-               ((blk[j + 2] as u32) << 8) | blk[j + 3];
+        w[i] = ((b64[j] as u32) << 24) | ((b64[j + 1] as u32) << 16) |
+               ((b64[j + 2] as u32) << 8) | b64[j + 3];
     }
     for i in 16..64 {
         let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
@@ -47,21 +58,16 @@ fn sha256_block(st: Sha256&, blk: const u8[:]) {
     var f = st.h[5];
     var g = st.h[6];
     var h = st.h[7];
-    for i in 64 {
-        let S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        let ch = (e & f) ^ ((~e) & g);
-        let temp1 = h + S1 + ch + SHA256_K[i] + w[i];
-        let S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = S0 + maj;
-        h = g;
-        g = f;
-        f = e;
-        e = d + temp1;
-        d = c;
-        c = b;
-        b = a;
-        a = temp1 + temp2;
+    for r in 8 {
+        let i = r * 8;
+        sha256_step(a, b, c, d, e, f, g, h, SHA256_K[i] + w[i]);
+        sha256_step(h, a, b, c, d, e, f, g, SHA256_K[i + 1] + w[i + 1]);
+        sha256_step(g, h, a, b, c, d, e, f, SHA256_K[i + 2] + w[i + 2]);
+        sha256_step(f, g, h, a, b, c, d, e, SHA256_K[i + 3] + w[i + 3]);
+        sha256_step(e, f, g, h, a, b, c, d, SHA256_K[i + 4] + w[i + 4]);
+        sha256_step(d, e, f, g, h, a, b, c, SHA256_K[i + 5] + w[i + 5]);
+        sha256_step(c, d, e, f, g, h, a, b, SHA256_K[i + 6] + w[i + 6]);
+        sha256_step(b, c, d, e, f, g, h, a, SHA256_K[i + 7] + w[i + 7]);
     }
     st.h[0] = st.h[0] + a;
     st.h[1] = st.h[1] + b;
@@ -73,36 +79,40 @@ fn sha256_block(st: Sha256&, blk: const u8[:]) {
     st.h[7] = st.h[7] + h;
 }
 
-fn sha256_update(st: Sha256&, data: const u8[:]) {
+inline fn sha256_update(st: Sha256&, data: const u8[:]) {
     var pos: i64 = 0;
     st.total_bytes = st.total_bytes + (data.len as u64);
     while pos + 64 <= data.len {
         sha256_block(st, data[pos..pos + 64]);
         pos += 64;
     }
+    var bl = st.buf_len;
     while pos < data.len {
-        st.buf[st.buf_len] = data[pos];
-        st.buf_len += 1;
+        st.buf[bl & 63] = data[pos];
+        bl += 1;
         pos += 1;
     }
+    st.buf_len = bl;
 }
 
-fn sha256_final(st: Sha256&) -> u8[32] {
+inline fn sha256_final(st: Sha256&) -> u8[32] {
     let bits = st.total_bytes * 8;
-    st.buf[st.buf_len] = 0x80;
-    st.buf_len += 1;
-    if st.buf_len > 56 {
-        while st.buf_len < 64 {
-            st.buf[st.buf_len] = 0;
-            st.buf_len += 1;
+    var bl = st.buf_len;
+    st.buf[bl & 63] = 0x80;
+    bl += 1;
+    if bl > 56 {
+        while bl < 64 {
+            st.buf[bl & 63] = 0;
+            bl += 1;
         }
         sha256_block(st, st.buf[..]);
-        st.buf_len = 0;
+        bl = 0;
     }
-    while st.buf_len < 56 {
-        st.buf[st.buf_len] = 0;
-        st.buf_len += 1;
+    while bl < 56 {
+        st.buf[bl & 63] = 0;
+        bl += 1;
     }
+    st.buf_len = bl;
     for i in 8 {
         let shift = (7 - i) * 8;
         st.buf[56 + i] = ((bits >> (shift as u64)) & 0xFF) as! u8;
@@ -119,13 +129,13 @@ fn sha256_final(st: Sha256&) -> u8[32] {
     return out;
 }
 
-fn sha256(data: const u8[:]) -> u8[32] {
+inline fn sha256(data: const u8[:]) -> u8[32] {
     var st = sha256_init();
     sha256_update(st, data);
     return sha256_final(st);
 }
 
-fn hex_encode(data: const u8[:], out: u8[>..]&) {
+inline fn hex_encode(data: const u8[:], out: u8[>..]&) {
     let digits = "0123456789abcdef";
     for b in data {
         out.push(digits[(b >> 4) as i64]);
@@ -133,7 +143,7 @@ fn hex_encode(data: const u8[:], out: u8[>..]&) {
     }
 }
 
-fn sha256_hex(data: const u8[:]) -> u8[>..] {
+inline fn sha256_hex(data: const u8[:]) -> u8[>..] {
     let digest = sha256(data);
     var out: u8[>..] = [];
     hex_encode(digest[..], out);
